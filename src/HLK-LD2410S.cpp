@@ -43,15 +43,19 @@ bool LD2410S::begin(uint32_t baudrate)
     _serial.begin(baudrate, SERIAL_8N1, _rxPin, _txPin);
     delay(100);
 
+    bool inConfig = false;
     for (int i = 0; i < 2; ++i)
     {
         if (enterConfigMode())
+        {
+            inConfig = true;
             break;
+        }
         LD2410S_LOG_LINE("Enter config mode failed!. Try again");
         delay(100);
-        if (i == 1)
-            return false;
     }
+    if (!inConfig)
+        return false;
 
     // Commented out to prevent forcing hardcoded 1m distance
     /*
@@ -62,13 +66,15 @@ bool LD2410S::begin(uint32_t baudrate)
     }
     */
 
-    if (!switchToMinimalMode())
+    for (int i = 0; i < 2; ++i)
     {
-        LD2410S_LOG_LINE("Switch to minimal mode failed!");
-        return false;
+        if (switchToMinimalMode())
+            return true;
+        LD2410S_LOG_LINE("Switch to minimal mode failed!. Try again");
+        delay(50);
     }
 
-    return true;
+    return false;
 }
 
 void LD2410S::beginPassive(uint32_t baudrate)
@@ -89,6 +95,9 @@ void LD2410S::beginPassive(uint32_t baudrate)
  */
 bool LD2410S::switchToStandardMode()
 {
+    while (_serial.available())
+        _serial.read();
+
     sendFrameHead();
 
     _serial.write(0x08);
@@ -100,24 +109,20 @@ bool LD2410S::switchToStandardMode()
     _serial.write(param, sizeof(param));
 
     sendFrameEnd();
+    _serial.flush();
 
-    unsigned long start = millis();
-    while (millis() - start < 1000)
+    uint8_t ack[14];
+    if (readAckFrame(ack, sizeof(ack), 0x7A, 1000))
     {
-        if (_serial.available() >= 14)
+        LD2410S_LOG_LINE("Switch to standard output mode data:");
+        for (uint8_t i = 0; i < sizeof(ack); ++i)
         {
-            uint8_t ack[14];
-            _serial.readBytes(ack, sizeof(ack));
-            LD2410S_LOG_LINE("Switch to standard output mode data:");
-            for (uint8_t i = 0; i < sizeof(ack); ++i)
-            {
-                LD2410S_LOG("%02X ", ack[i]);
-            }
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA && ack[6] == 0x7A && ack[7] == 0x01)
-            {
-                LD2410S_LOG_LINE("Change to standard data output mode success");
-                return true;
-            }
+            LD2410S_LOG("%02X ", ack[i]);
+        }
+        if (ack[8] == 0x00 && ack[9] == 0x00)
+        {
+            LD2410S_LOG_LINE("Change to standard data output mode success");
+            return true;
         }
     }
     return false;
@@ -148,25 +153,21 @@ bool LD2410S::switchToMinimalMode()
     _serial.write(param, sizeof(param));
 
     sendFrameEnd();
+    _serial.flush();
 
-    unsigned long start = millis();
-    while (millis() - start < 1000)
+    uint8_t ack[14];
+    if (readAckFrame(ack, sizeof(ack), 0x7A, 1000))
     {
-        if (_serial.available() >= 14)
+        LD2410S_LOG_LINE("Switch to minimal output mode data:");
+        for (uint8_t i = 0; i < sizeof(ack); ++i)
         {
-            uint8_t ack[14];
-            _serial.readBytes(ack, sizeof(ack));
-            LD2410S_LOG_LINE("Switch to minimal output mode data:");
-            for (uint8_t i = 0; i < sizeof(ack); ++i)
-            {
-                LD2410S_LOG("%02X ", ack[i]);
-            }
-            LD2410S_LOG_LINE("");
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA && ack[6] == 0x7A && ack[7] == 0x01)
-            {
-                LD2410S_LOG_LINE("Change to minimal data output mode success");
-                return true;
-            }
+            LD2410S_LOG("%02X ", ack[i]);
+        }
+        LD2410S_LOG_LINE("");
+        if (ack[8] == 0x00 && ack[9] == 0x00)
+        {
+            LD2410S_LOG_LINE("Change to minimal data output mode success");
+            return true;
         }
     }
     return false;
@@ -202,33 +203,67 @@ void LD2410S::loop()
     {
         uint8_t byte = _serial.read();
 
+        if (pos == 0) {
+            if (byte == 0x6E
+#ifdef LD2410S_FULL
+                || byte == 0xF4
+#endif
+            ) {
+                buffer[pos++] = byte;
+            }
+            continue;
+        }
+
         buffer[pos++] = byte;
 
-        if (pos == 1) {
-            if (buffer[0] != 0x6E && buffer[0] != 0xF4) {
-                pos = 0; // Invalid start
+        if (buffer[0] == 0x6E) {
+            // Minimal frame is always 5 bytes: 6E <state> <dist_lo> <dist_hi> 62
+            if (pos == 5) {
+                if (buffer[4] == 0x62 && parseMinimalFrame(buffer, pos)) {
+                    pos = 0;
+                } else {
+                    size_t next_start = 0;
+                    for (size_t i = 1; i < pos; i++) {
+                        if (buffer[i] == 0x6E
+#ifdef LD2410S_FULL
+                            || buffer[i] == 0xF4
+#endif
+                        ) {
+                            next_start = i;
+                            break;
+                        }
+                    }
+                    if (next_start > 0) {
+                        size_t rem = pos - next_start;
+                        memmove(buffer, &buffer[next_start], rem);
+                        pos = rem;
+                    } else {
+                        pos = 0;
+                    }
+                }
             }
-        } else if (pos == 2 && buffer[0] == 0xF4) {
-            if (buffer[1] != 0xF3) pos = 0;
-        } else if (pos == 3 && buffer[0] == 0xF4) {
-            if (buffer[2] != 0xF2) pos = 0;
-        } else if (pos == 4 && buffer[0] == 0xF4) {
-            if (buffer[3] != 0xF1) pos = 0;
-        } else if (buffer[0] == 0x6E && (buffer[pos-1] == 0x62 || pos >= 5)) {
-            // Minimal frame is 5 bytes
-            parseMinimalFrame(buffer, pos);
-            pos = 0;
         }
 #ifdef LD2410S_FULL
-        else if (buffer[0] == 0xF4 && pos >= 80) {
-            // Standard frame is 80 bytes
-            if (buffer[76] == 0xF8 && buffer[77] == 0xF7 && buffer[78] == 0xF6 && buffer[79] == 0xF5) {
-                parseStandardFrame(buffer, pos);
+        else if (buffer[0] == 0xF4) {
+            if ((pos == 2 && buffer[1] != 0xF3) ||
+                (pos == 3 && buffer[2] != 0xF2) ||
+                (pos == 4 && buffer[3] != 0xF1)) {
+                if (byte == 0x6E || byte == 0xF4) {
+                    buffer[0] = byte;
+                    pos = 1;
+                } else {
+                    pos = 0;
+                }
+            } else if (pos >= 80) {
+                // Standard frame is 80 bytes
+                if (buffer[76] == 0xF8 && buffer[77] == 0xF7 && buffer[78] == 0xF6 && buffer[79] == 0xF5) {
+                    parseStandardFrame(buffer, pos);
+                }
+                pos = 0;
             }
-            pos = 0;
         }
 #endif
-        
+
         if (pos >= MAX_FRAME_SIZE) {
             pos = 0;
         }
@@ -342,6 +377,49 @@ void LD2410S::sendFrameEnd()
 }
 
 
+bool LD2410S::readAckFrame(uint8_t *ack, size_t expectedLen, uint8_t expectedCmd, unsigned long timeoutMs)
+{
+    if (!ack || expectedLen < 12)
+        return false;
+
+    unsigned long start = millis();
+    int matched = 0;
+    size_t ack_idx = 0;
+
+    while (millis() - start < timeoutMs)
+    {
+        if (_serial.available())
+        {
+            uint8_t b = _serial.read();
+            if (matched == 0 && b == 0xFD) { ack[0] = b; matched = 1; ack_idx = 1; }
+            else if (matched == 1 && b == 0xFC) { ack[1] = b; matched = 2; ack_idx = 2; }
+            else if (matched == 2 && b == 0xFB) { ack[2] = b; matched = 3; ack_idx = 3; }
+            else if (matched == 3 && b == 0xFA) { ack[3] = b; matched = 4; ack_idx = 4; }
+            else if (matched >= 4) {
+                ack[ack_idx++] = b;
+                if (ack_idx == expectedLen) {
+                    if (ack[6] == expectedCmd && ack[7] == 0x01 &&
+                        ack[expectedLen - 4] == 0x04 && ack[expectedLen - 3] == 0x03 &&
+                        ack[expectedLen - 2] == 0x02 && ack[expectedLen - 1] == 0x01) {
+                        return true;
+                    }
+                    if (b == 0xFD) { ack[0] = b; matched = 1; ack_idx = 1; } else { matched = 0; }
+                }
+            } else if (b == 0xFD) {
+                ack[0] = b; matched = 1; ack_idx = 1;
+            } else {
+                matched = 0;
+            }
+        }
+        else
+        {
+            delay(1);
+        }
+    }
+    return false;
+}
+
+
 /**
  * @brief Sends the command to enter configuration mode on the LD2410S device.
  *
@@ -361,36 +439,14 @@ bool LD2410S::enterConfigMode()
     const uint8_t cmd[] = {0x04, 0x00, 0xFF, 0x00, 0x01, 0x00};
     _serial.write(cmd, sizeof(cmd));
     sendFrameEnd();
+    _serial.flush();
 
-    unsigned long start = millis();
-    int matched = 0;
     uint8_t ack[18];
-    int ack_idx = 0;
-
-    while (millis() - start < 500)
+    if (readAckFrame(ack, sizeof(ack), 0xFF, 500) &&
+        ack[10] == 0x03 && ack[11] == 0x00)
     {
-        if (_serial.available())
-        {
-            uint8_t b = _serial.read();
-            if (matched == 0 && b == 0xFD) { ack[0] = b; matched = 1; ack_idx = 1; }
-            else if (matched == 1 && b == 0xFC) { ack[1] = b; matched = 2; ack_idx = 2; }
-            else if (matched == 2 && b == 0xFB) { ack[2] = b; matched = 3; ack_idx = 3; }
-            else if (matched == 3 && b == 0xFA) { ack[3] = b; matched = 4; ack_idx = 4; }
-            else if (matched >= 4) {
-                ack[ack_idx++] = b;
-                if (ack_idx == 18) {
-                    if (ack[6] == 0xFF && ack[7] == 0x01 && ack[10] == 0x03 && ack[11] == 0x00) {
-                        LD2410S_LOG_LINE("Enter config mode Ok");
-                        return true;
-                    }
-                    if (b == 0xFD) { ack[0] = b; matched = 1; ack_idx = 1; } else { matched = 0; }
-                }
-            } else if (b == 0xFD) {
-                ack[0] = b; matched = 1; ack_idx = 1;
-            } else {
-                matched = 0; // Reset state machine on mismatch
-            }
-        }
+        LD2410S_LOG_LINE("Enter config mode Ok");
+        return true;
     }
     return false;
 }
@@ -407,25 +463,20 @@ bool LD2410S::enterConfigMode()
  */
 bool LD2410S::exitConfigMode()
 {
+    while (_serial.available())
+        _serial.read();
+
     sendFrameHead();
     const uint8_t cmd[] = {0x02, 0x00, 0xFE, 0x00};
     _serial.write(cmd, sizeof(cmd));
     sendFrameEnd();
+    _serial.flush();
 
-    unsigned long start = millis();
-    while (millis() - start < 500)
+    uint8_t ack[14];
+    if (readAckFrame(ack, sizeof(ack), 0xFE, 500))
     {
-        if (_serial.available() >= 14)
-        {
-            uint8_t ack[14];
-            _serial.readBytes(ack, sizeof(ack));
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA &&
-                ack[6] == 0xFE && ack[7] == 0x01)
-            {
-                LD2410S_LOG_LINE("Exit config mode Ok");
-                return true;
-            }
-        }
+        LD2410S_LOG_LINE("Exit config mode Ok");
+        return true;
     }
     return false;
 }
@@ -463,27 +514,17 @@ bool LD2410S::writeGenericParametersCommand()
     sendFrameEnd();
     _serial.flush();
 
-    unsigned long start = millis();
-
-    while (millis() - start < 1000)
+    uint8_t ack[14];
+    if (readAckFrame(ack, sizeof(ack), 0x70, 1000))
     {
-        if (_serial.available() >= 14)
+        LD2410S_LOG_LINE("Generic parameters data: ");
+        for (int i = 0; i < 14; i++)
         {
-            uint8_t ack[14];
-            _serial.readBytes(ack, sizeof(ack));
-            LD2410S_LOG_LINE("Generic parameters data: ");
-            for (int i = 0; i < 14; i++)
-            {
-                LD2410S_LOG("%02X ", ack[i]);
-            }
-            LD2410S_LOG_LINE("");
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA &&
-                ack[6] == 0x70 && ack[7] == 0x01)
-            {
-                LD2410S_LOG_LINE("Write generic parameters Ok");
-                return true;
-            }
+            LD2410S_LOG("%02X ", ack[i]);
         }
+        LD2410S_LOG_LINE("");
+        LD2410S_LOG_LINE("Write generic parameters Ok");
+        return true;
     }
     return false;
 }
@@ -598,6 +639,9 @@ static uint32_t parseLEUint32(const uint8_t *data)
  */
 bool LD2410S::readCommonParametersCommand(uint32_t &farthest_distance, uint32_t &nearest_distance, uint32_t &delay_time, uint32_t &freq_status, uint32_t &freq_distance, uint32_t &respond_speed)
 {
+    while (_serial.available())
+        _serial.read();
+
     sendFrameHead();
 
     const uint8_t cmd[] = {
@@ -607,42 +651,33 @@ bool LD2410S::readCommonParametersCommand(uint32_t &farthest_distance, uint32_t 
         0x0C, 0x00, 0x0B, 0x00};
     _serial.write(cmd, sizeof(cmd));
     sendFrameEnd();
+    _serial.flush();
 
-    unsigned long start = millis();
-
-    while (millis() - start < 1000)
+    uint8_t ack[38];
+    if (readAckFrame(ack, sizeof(ack), 0x71, 1000) &&
+        ack[8] == 0x00 && ack[9] == 0x00)
     {
-        if (_serial.available() >= 38)
+        LD2410S_LOG_LINE("Commond parameters data: ");
+        for (int i = 0; i < 38; i++)
         {
-            uint8_t ack[38];
-            _serial.readBytes(ack, sizeof(ack));
-
-            LD2410S_LOG_LINE("Commond parameters data: ");
-            for (int i = 0; i < 38; i++)
-            {
-                LD2410S_LOG("%02X ", ack[i]);
-            }
-
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA &&
-                ack[6] == 0x71 && ack[7] == 0x01 && ack[8] == 0x00 && ack[9] == 0x00)
-            {
-                farthest_distance = parseLEUint32(&ack[10]);
-                nearest_distance = parseLEUint32(&ack[14]);
-                delay_time = parseLEUint32(&ack[18]);
-                freq_status = parseLEUint32(&ack[22]);
-                freq_distance = parseLEUint32(&ack[26]);
-                respond_speed = parseLEUint32(&ack[30]);
-
-                LD2410S_LOG("\nfarthest_distance = %d", farthest_distance);
-                LD2410S_LOG("\nnearest_distance = %d", nearest_distance);
-                LD2410S_LOG("\ndelay_time = %d", delay_time);
-                LD2410S_LOG("\nfreq_status = %d", freq_status);
-                LD2410S_LOG("\nfreq_distance = %d", freq_distance);
-                LD2410S_LOG("\nrespond_speed = %d\n", respond_speed);
-
-                return true;
-            }
+            LD2410S_LOG("%02X ", ack[i]);
         }
+
+        farthest_distance = parseLEUint32(&ack[10]);
+        nearest_distance = parseLEUint32(&ack[14]);
+        delay_time = parseLEUint32(&ack[18]);
+        freq_status = parseLEUint32(&ack[22]);
+        freq_distance = parseLEUint32(&ack[26]);
+        respond_speed = parseLEUint32(&ack[30]);
+
+        LD2410S_LOG("\nfarthest_distance = %d", farthest_distance);
+        LD2410S_LOG("\nnearest_distance = %d", nearest_distance);
+        LD2410S_LOG("\ndelay_time = %d", delay_time);
+        LD2410S_LOG("\nfreq_status = %d", freq_status);
+        LD2410S_LOG("\nfreq_distance = %d", freq_distance);
+        LD2410S_LOG("\nrespond_speed = %d\n", respond_speed);
+
+        return true;
     }
     return false;
 }
@@ -670,32 +705,23 @@ bool LD2410S::readFirmwareVersion(uint16_t &major, uint16_t &minor, uint16_t &pa
     sendFrameEnd();
     _serial.flush();
 
-    unsigned long start = millis();
-    while (millis() - start < 1000)
+    uint8_t ack[24];
+    if (readAckFrame(ack, sizeof(ack), 0x00, 1000))
     {
-        if (_serial.available() >= 24)
+        LD2410S_LOG_LINE("Firmware version data:");
+        for (int i = 0; i < 24; i++)
         {
-            uint8_t ack[24];
-            _serial.readBytes(ack, sizeof(ack));
-            LD2410S_LOG_LINE("Firmware version data:");
-            for (int i = 0; i < 24; i++)
-            {
-                LD2410S_LOG("%02X ", ack[i]);
-            }
-            LD2410S_LOG_LINE();
-
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA &&
-                ack[6] == 0x00 && ack[7] == 0x01)
-            {
-                major = (static_cast<uint16_t>(ack[15]) << 8) | ack[14];
-                minor = (static_cast<uint16_t>(ack[17]) << 8) | ack[16];
-                patch = (static_cast<uint16_t>(ack[19]) << 8) | ack[18];
-                LD2410S_LOG_LINE("Read firmware version  Ok");
-                LD2410S_LOG("\nmajor = %d, minor = %d, patch = %d", major, minor, patch);
-                delay(50);
-                return true;
-            }
+            LD2410S_LOG("%02X ", ack[i]);
         }
+        LD2410S_LOG_LINE();
+
+        major = (static_cast<uint16_t>(ack[15]) << 8) | ack[14];
+        minor = (static_cast<uint16_t>(ack[17]) << 8) | ack[16];
+        patch = (static_cast<uint16_t>(ack[19]) << 8) | ack[18];
+        LD2410S_LOG_LINE("Read firmware version  Ok");
+        LD2410S_LOG("\nmajor = %d, minor = %d, patch = %d", major, minor, patch);
+        delay(50);
+        return true;
     }
     delay(50);
     return false;
@@ -737,30 +763,20 @@ bool LD2410S::readSerialNumber(char *buffer, size_t len)
     sendFrameEnd();
     _serial.flush();
 
-    unsigned long start = millis();
-    while (millis() - start < 1000)
+    uint8_t ack[24];
+    if (readAckFrame(ack, sizeof(ack), 0x11, 1000) &&
+        ack[8] == 0x00 && ack[9] == 0x00)
     {
-        if (_serial.available() >= 24)
-        {
-            uint8_t ack[24];
-            _serial.readBytes(ack, sizeof(ack));
+        LD2410S_LOG_LINE("Serial number data: ");
+        for (int i = 0; i < 24; ++i)
+            LD2410S_LOG("%02X ", ack[i]);
+        LD2410S_LOG_LINE();
 
-            LD2410S_LOG_LINE("Serial number data: ");
-            for (int i = 0; i < 24; ++i)
-                LD2410S_LOG("%02X ", ack[i]);
-            LD2410S_LOG_LINE();
-
-            if (ack[0] == 0xFD && ack[1] == 0xFC && ack[2] == 0xFB && ack[3] == 0xFA &&
-                ack[6] == 0x11 && ack[7] == 0x01 &&
-                ack[8] == 0x00 && ack[9] == 0x00)
-            {
-                for (uint8_t i = 0; i < 8; i++)
-                    buffer[i] = static_cast<char>(ack[12 + i]);
-                buffer[8] = '\0';
-                delay(50);
-                return true;
-            }
-        }
+        for (uint8_t i = 0; i < 8; i++)
+            buffer[i] = static_cast<char>(ack[12 + i]);
+        buffer[8] = '\0';
+        delay(50);
+        return true;
     }
     delay(50);
     return false;

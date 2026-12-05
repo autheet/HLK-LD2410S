@@ -228,6 +228,11 @@ protected:
     void sendFrameEnd();
 
     /**
+     * @brief Wait for and synchronize on a command ACK frame (FD FC FB FA ... 04 03 02 01)
+     */
+    bool readAckFrame(uint8_t *ack, size_t expectedLen, uint8_t expectedCmd, unsigned long timeoutMs);
+
+    /**
      * @brief Write default configuration parameters to sensor
      * @return true if ACK received
      */
