@@ -37,6 +37,9 @@
 class LD2410S
 {
 public:
+    static constexpr size_t RX_BUFFER_SIZE = 128; // Largest frame: 110-byte 16-gate threshold ACK
+    static constexpr uint32_t FRAME_TIMEOUT_MS = 150;
+
     /**
      * @brief Constructor
      * @param serial Reference to HardwareSerial object
@@ -65,7 +68,7 @@ public:
 
     /**
      * @brief Set generic parameters like unmanned delay and reporting frequency
-     * @param delay_s Unmanned delay in seconds (10 to 120)
+     * @param delay_s Unmanned delay in seconds (0 to 120)
      * @param status_report_hz Status reporting frequency in Hz (0.5 to 8.0)
      * @param range_report_hz Distance reporting frequency in Hz (0.5 to 8.0)
      * @param response_speed Response speed (5 for Normal, 10 for Fast)
@@ -77,6 +80,26 @@ public:
      * @brief Read and process incoming frames (non-blocking)
      */
     void loop();
+
+    /**
+     * @brief Reset partial frame state and consecutive dropped-frame counter
+     */
+    void resetParser();
+
+    /**
+     * @brief Total dropped/corrupt frames observed since construction
+     */
+    uint32_t droppedFrames() const;
+
+    /**
+     * @brief Consecutive dropped frames since the last valid accepted frame (saturates at 255)
+     */
+    uint8_t consecutiveDroppedFrames() const;
+
+    /**
+     * @brief Returns true if consecutive dropped frames reached dropThreshold
+     */
+    bool needsResync(uint8_t dropThreshold = 10) const;
 
     /**
      * @brief Enter configuration mode
@@ -170,7 +193,6 @@ public:
 
     /**
      * @brief Read 8-byte serial number
-
      * @param buffer Buffer to store null-terminated serial number
      * @param len Buffer size (must be at least 9)
      * @return true if successful
@@ -203,16 +225,28 @@ public:
 #endif
 
 private:
+    enum class FrameType : uint8_t { NONE, SHORT_DATA, STD_DATA, COMMAND };
+
+    void processIncoming();
+    void receiveByte(uint8_t byte);
+    void handleFrame();
+    void handleCommandAck(const uint8_t *frame, size_t len);
+    void resetFrameState();
+    void countDroppedFrame();
+    void resyncBuffer();
+    static bool isStartByte(uint8_t byte);
+
     /**
-     * @brief Parse minimal output frame
-     * @param frame Data frame
-     * @param len Length
-     * @return true if successfully parsed
+     * @brief Parse minimal output frame (6E <state> <dist_lo> <dist_hi> 62)
      */
-    bool parseMinimalFrame(uint8_t *frame, size_t len);
+    bool parseMinimalFrame(const uint8_t *frame, size_t len);
+
+    /**
+     * @brief Parse standard output frame (F4 F3 F2 F1 <2B len> <payload> F8 F7 F6 F5)
+     */
+    bool parseStandardFrame(const uint8_t *frame, size_t len);
 
 #ifdef LD2410S_FULL
-    bool parseStandardFrame(uint8_t *frame, size_t len);
     uint8_t _energyGates[64] = {0}; ///< Raw energy bytes for 16 distance gates
 #endif
 
@@ -228,9 +262,10 @@ protected:
     void sendFrameEnd();
 
     /**
-     * @brief Wait for and synchronize on a command ACK frame (FD FC FB FA ... 04 03 02 01)
+     * @brief Wait for and capture a length-delimited command ACK frame via the unified parser
      */
-    bool readAckFrame(uint8_t *ack, size_t expectedLen, uint8_t expectedCmd, unsigned long timeoutMs);
+    bool readAckFrame(uint8_t *ack, size_t maxLen, size_t &actualLen,
+                      uint8_t expectedCmd, unsigned long timeoutMs);
 
     /**
      * @brief Write default configuration parameters to sensor
@@ -238,10 +273,28 @@ protected:
      */
     bool writeGenericParametersCommand();
 
-    HardwareSerial &_serial; ///< Reference to serial port
-    int _rxPin;              ///< GPIO used for sensor TX
-    int _txPin;              ///< GPIO used for sensor RX
-    bool _motion = false;    ///< Internal motion state
-    uint16_t _distance = 0;  ///< Last known distance
-    uint32_t _lastFrameTime = 0; ///< Last frame millis
+    HardwareSerial &_serial;       ///< Reference to serial port
+    int _rxPin;                    ///< GPIO used for sensor TX
+    int _txPin;                    ///< GPIO used for sensor RX
+    bool _motion = false;          ///< Internal motion state
+    uint16_t _distance = 0;        ///< Last known distance
+    uint32_t _lastFrameTime = 0;   ///< Last frame millis
+
+    // Unified frame parser state
+    uint8_t _rxBuf[RX_BUFFER_SIZE] = {0};
+    uint8_t _rxLen = 0;
+    uint8_t _expectedLen = 0;
+    FrameType _frameType = FrameType::NONE;
+    uint32_t _lastByteTime = 0;
+    uint32_t _droppedFrames = 0;
+    uint8_t _consecutiveDropped = 0;
+    bool _inResync = false;
+    bool _resyncNeeded = false;
+
+    // Active command ACK capture slot (populated only during readAckFrame)
+    uint8_t *_ackOutBuf = nullptr;
+    size_t _ackOutCap = 0;
+    size_t _ackOutLen = 0;
+    uint8_t _ackExpectedCmd = 0;
+    bool _ackReady = false;
 };
