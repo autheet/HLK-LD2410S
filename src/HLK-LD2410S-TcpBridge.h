@@ -19,15 +19,25 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <WiFiServer.h>
+#include <errno.h>
 #include <esp_log.h>
+#include <string.h>
 
 class LD2410STcpBridge
 {
 public:
     static constexpr size_t CHUNK_SIZE = 128;
+    static constexpr size_t MAX_BYTES_PER_LOOP = 4096;
+    static constexpr size_t UART_RX_BUFFER_SIZE = 4096;
+    static constexpr size_t UART_TX_BUFFER_SIZE = 1024;
 
     /**
-     * @brief Construct a TCP-to-UART bridge for an LD2410S radar module.
+     * @brief Construct a raw TCP-to-UART bridge for an LD2410S radar module.
+     *
+     * Forwards only bare UART bytes directly between the radar's HardwareSerial
+     * port and the connected TCP client — no ESP logs, framing, or commands are
+     * ever injected into the TCP or UART stream.
+     *
      * @param serial HardwareSerial port wired to the radar (e.g. Serial2)
      * @param rxPin ESP32 RX GPIO connected to radar OT1 (TX)
      * @param txPin ESP32 TX GPIO connected to radar RX
@@ -44,7 +54,7 @@ public:
           _server(port) {}
 
     /**
-     * @brief Start listening for TCP clients while keeping the radar UART closed (high-Z).
+     * @brief Start listening for TCP clients while keeping the radar UART closed.
      * @return true if the TCP listener started successfully.
      */
     bool begin()
@@ -53,26 +63,33 @@ public:
         _stopped = false;
         _paused = false;
         _clientWasConnected = false;
+        _lastError = 0;
+        _lastDisconnectMs = 0;
         _bytesToRadar = 0;
         _bytesFromRadar = 0;
         releasePins();
 
-        _server.begin();
+        if (_server) {
+            _server.stop();
+        }
+        errno = 0;
+        _server.begin(_port);
         _server.setNoDelay(true);
         if (_server) {
             ESP_LOGI(logTag(),
-                     "LD2410S TCP Bridge listening on %s:%u (UART idle until client connects)",
+                     "LD2410S TCP Bridge listening on %s:%u (raw radar UART idle until client connects)",
                      WiFi.localIP().toString().c_str(), (unsigned int)_port);
             return true;
         }
-        ESP_LOGE(logTag(), "LD2410S TCP Bridge FAILED to start on port %u!",
-                 (unsigned int)_port);
+        _lastError = errno;
+        ESP_LOGE(logTag(), "LD2410S TCP Bridge FAILED to start on port %u (errno=%d: %s)!",
+                 (unsigned int)_port, _lastError, strerror(_lastError));
         return false;
     }
 
     /**
      * @brief Permanently stop the bridge (e.g. before OTA): closes any active client,
-     *        shuts down the UART, releases pins to high-Z, and stops the TCP listener.
+     *        shuts down the UART, releases pins, and stops the TCP listener.
      */
     void stop()
     {
@@ -123,11 +140,13 @@ public:
         }
         _paused = false;
         if (!_server) {
-            _server.begin();
+            errno = 0;
+            _server.begin(_port);
             _server.setNoDelay(true);
-            ESP_LOGI(logTag(), "LD2410S TCP Bridge %s on %s:%u",
+            _lastError = _server ? 0 : errno;
+            ESP_LOGI(logTag(), "LD2410S TCP Bridge %s on %s:%u (errno=%d)",
                      _server ? "listening" : "FAILED",
-                     WiFi.localIP().toString().c_str(), (unsigned int)_port);
+                     WiFi.localIP().toString().c_str(), (unsigned int)_port, _lastError);
         }
     }
 
@@ -142,7 +161,7 @@ public:
     }
 
     /**
-     * @brief Poll for TCP client connect/disconnect and forward buffered chunks.
+     * @brief Poll for TCP client connect/disconnect and forward raw radar UART bytes.
      *        Call frequently from the main/bootdelay loop.
      */
     void loop()
@@ -166,6 +185,7 @@ public:
                 _client.setNoDelay(true);
                 _bytesToRadar = 0;
                 _bytesFromRadar = 0;
+                _lastDisconnectMs = 0;
                 _clientWasConnected = true;
                 ESP_LOGI(logTag(), "LD2410S Host Tool connected from %s!",
                          _client.remoteIP().toString().c_str());
@@ -182,6 +202,7 @@ public:
                          "LD2410S Host Tool disconnected (TCP->Radar: %u B, Radar->TCP: %u B).",
                          (unsigned int)_bytesToRadar, (unsigned int)_bytesFromRadar);
                 _clientWasConnected = false;
+                _lastDisconnectMs = millis();
             }
             if (_client) {
                 _client.stop();
@@ -189,39 +210,44 @@ public:
             closeSerial();
         }
 
-        // Buffered bidirectional passthrough between TCP and UART
+        // Raw bidirectional passthrough between TCP and radar UART (capped per loop tick)
         if (_client && _client.connected() && _serialActive) {
             uint8_t buf[CHUNK_SIZE];
-            size_t len;
-            while ((len = _client.available()) > 0) {
-                if (len > sizeof(buf)) {
-                    len = sizeof(buf);
-                }
-                size_t bytesRead = _client.read(buf, len);
-                if (bytesRead == 0) {
+            size_t moved = 0;
+            int avail;
+            while (moved < MAX_BYTES_PER_LOOP && (avail = _client.available()) > 0) {
+                size_t toRead = (size_t)avail > sizeof(buf) ? sizeof(buf) : (size_t)avail;
+                int bytesRead = _client.read(buf, toRead);
+                if (bytesRead <= 0) {
                     break;
                 }
-                _serial.write(buf, bytesRead);
-                _bytesToRadar += bytesRead;
-                ESP_LOGV(logTag(), "TCP -> Radar: %u bytes", (unsigned int)bytesRead);
+                _serial.write(buf, (size_t)bytesRead);
+                _bytesToRadar += (uint32_t)bytesRead;
+                moved += (size_t)bytesRead;
+                ESP_LOGV(logTag(), "TCP -> Radar: %d bytes", bytesRead);
             }
-            while ((len = _serial.available()) > 0) {
-                if (len > sizeof(buf)) {
-                    len = sizeof(buf);
-                }
-                size_t bytesRead = _serial.read(buf, len);
+
+            moved = 0;
+            while (moved < MAX_BYTES_PER_LOOP && (avail = _serial.available()) > 0) {
+                size_t toRead = (size_t)avail > sizeof(buf) ? sizeof(buf) : (size_t)avail;
+                size_t bytesRead = _serial.read(buf, toRead);
                 if (bytesRead == 0) {
                     break;
                 }
-                _client.write(buf, bytesRead);
-                _bytesFromRadar += bytesRead;
-                ESP_LOGV(logTag(), "Radar -> TCP: %u bytes", (unsigned int)bytesRead);
+                size_t written = _client.write(buf, bytesRead);
+                _bytesFromRadar += (uint32_t)written;
+                moved += written;
+                ESP_LOGV(logTag(), "Radar -> TCP: %u/%u bytes",
+                         (unsigned int)written, (unsigned int)bytesRead);
+                if (written < bytesRead) {
+                    break;
+                }
             }
         }
     }
 
     /**
-     * @brief Close the radar UART if open and set RX/TX pins to high-Z INPUT.
+     * @brief Close the radar UART if open and release RX/TX pins safely.
      */
     void closeSerial()
     {
@@ -234,7 +260,8 @@ public:
     }
 
     /**
-     * @brief Put RX/TX pins into high-Z INPUT state.
+     * @brief Release UART pins without causing a UART BREAK on the radar RX line.
+     *        RX is high-Z INPUT; TX uses INPUT_PULLUP to hold radar RX cleanly idle-HIGH.
      */
     void releasePins() const
     {
@@ -242,14 +269,17 @@ public:
             pinMode(_rxPin, INPUT);
         }
         if (_txPin >= 0) {
-            pinMode(_txPin, INPUT);
+            pinMode(_txPin, INPUT_PULLUP);
         }
     }
 
+    bool isListening() { return (bool)_server; }
     bool isClientConnected() { return (_client && _client.connected()); }
     bool isSerialActive() const { return _serialActive; }
     bool isStopped() const { return _stopped; }
     bool isPaused() const { return _paused; }
+    int lastError() const { return _lastError; }
+    uint32_t lastDisconnectMs() const { return _lastDisconnectMs; }
     uint16_t port() const { return _port; }
     uint32_t baudrate() const { return _baudrate; }
     uint32_t bytesToRadar() const { return _bytesToRadar; }
@@ -267,6 +297,10 @@ private:
             return;
         }
 
+        if (!_serial) {
+            _serial.setRxBufferSize(UART_RX_BUFFER_SIZE);
+            _serial.setTxBufferSize(UART_TX_BUFFER_SIZE);
+        }
         _serial.begin(_baudrate, SERIAL_8N1, _rxPin, _txPin);
         _serial.setRxFIFOFull(1);
         _serial.setRxTimeout(1);
@@ -295,6 +329,8 @@ private:
     bool _stopped = false;
     bool _paused = false;
     bool _clientWasConnected = false;
+    int _lastError = 0;
+    uint32_t _lastDisconnectMs = 0;
     uint32_t _bytesToRadar = 0;
     uint32_t _bytesFromRadar = 0;
 };
