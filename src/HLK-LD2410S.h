@@ -173,9 +173,11 @@ public:
     /**
      * @brief Run automatic background calibration
      * @param duration_s Duration in seconds (e.g., 120 for 2 mins)
+     * @param trigger_factor Trigger threshold factor (default 2)
+     * @param retention_factor Retention/hold threshold factor (default 1)
      * @return true if successful
      */
-    bool runAutoCalibration(uint16_t duration_s);
+    bool runAutoCalibration(uint16_t duration_s, uint16_t trigger_factor = 2, uint16_t retention_factor = 1);
 
     /**
      * @brief Read background trigger thresholds

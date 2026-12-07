@@ -158,7 +158,7 @@ void LD2410S::receiveByte(uint8_t byte)
         if (_rxLen == 6) {
             uint16_t payloadLen = static_cast<uint16_t>(_rxBuf[4]) |
                                   (static_cast<uint16_t>(_rxBuf[5]) << 8);
-            if (payloadLen < 4 || static_cast<size_t>(payloadLen) + 10 > RX_BUFFER_SIZE) {
+            if (payloadLen < 3 || static_cast<size_t>(payloadLen) + 10 > RX_BUFFER_SIZE) {
                 countDroppedFrame();
                 resyncBuffer();
                 return;
@@ -212,7 +212,7 @@ void LD2410S::handleFrame()
         break;
 
     case FrameType::STD_DATA:
-        if (_rxLen >= 14 &&
+        if (_rxLen >= 13 &&
             _rxBuf[_rxLen - 4] == 0xF8 && _rxBuf[_rxLen - 3] == 0xF7 &&
             _rxBuf[_rxLen - 2] == 0xF6 && _rxBuf[_rxLen - 1] == 0xF5 &&
             parseStandardFrame(_rxBuf, _rxLen)) {
@@ -350,6 +350,12 @@ bool LD2410S::parseMinimalFrame(const uint8_t *frame, size_t len)
 
 bool LD2410S::parseStandardFrame(const uint8_t *frame, size_t len)
 {
+    // Auto-threshold calibration progress frame: F4 F3 F2 F1 <len> 03 ... F8 F7 F6 F5
+    if (len >= 13 && len <= 16 && frame[6] == 0x03) {
+        _lastFrameTime = millis();
+        return true;
+    }
+
     if (len < 14) {
         return false;
     }
@@ -780,12 +786,18 @@ bool LD2410S::writeSensitivityConfig(const uint32_t trigger_thresholds[16], cons
            actualLen >= 14 && ack[8] == 0x00 && ack[9] == 0x00;
 }
 
-bool LD2410S::runAutoCalibration(uint16_t duration_s)
+bool LD2410S::runAutoCalibration(uint16_t duration_s, uint16_t trigger_factor, uint16_t retention_factor)
 {
     processIncoming();
 
+    // Command 0x0009 (Automatically update threshold):
+    // len=0x0008 (8 bytes): cmd(0x0009) + trigger_factor(2B) + retention_factor(2B) + scan_time_s(2B)
     sendFrameHead();
-    uint8_t cmd[] = {0x63, 0x00, 0x09, 0x00,
+    uint8_t cmd[] = {0x08, 0x00, 0x09, 0x00,
+                     static_cast<uint8_t>(trigger_factor & 0xFF),
+                     static_cast<uint8_t>((trigger_factor >> 8) & 0xFF),
+                     static_cast<uint8_t>(retention_factor & 0xFF),
+                     static_cast<uint8_t>((retention_factor >> 8) & 0xFF),
                      static_cast<uint8_t>(duration_s & 0xFF),
                      static_cast<uint8_t>((duration_s >> 8) & 0xFF)};
     _serial.write(cmd, sizeof(cmd));
@@ -802,19 +814,26 @@ bool LD2410S::readTriggerThresholds(uint32_t trigger_thresholds[16])
 {
     processIncoming();
 
+    // Command 0x0073 (Read trigger thresholds for gates 0..15):
+    // len=0x0022 (34 bytes): cmd(0x0073) + 16 * 2-byte gate indices (0x0000..0x000F)
     sendFrameHead();
-    const uint8_t cmd[] = {0x61, 0x00, 0x71, 0x00};
+    const uint8_t cmd[] = {
+        0x22, 0x00, 0x73, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+        0x04, 0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00,
+        0x08, 0x00, 0x09, 0x00, 0x0A, 0x00, 0x0B, 0x00,
+        0x0C, 0x00, 0x0D, 0x00, 0x0E, 0x00, 0x0F, 0x00};
     _serial.write(cmd, sizeof(cmd));
     sendFrameEnd();
     _serial.flush();
 
+    // ACK: FD FC FB FA | 44 00 | 73 01 | 00 00 | 16 * 4-byte LE values | 04 03 02 01 (78 bytes)
     uint8_t ack[RX_BUFFER_SIZE];
     size_t actualLen = 0;
-    if (readAckFrame(ack, sizeof(ack), actualLen, 0x71, 1500) &&
-        actualLen >= 110 && ack[8] == 0x00 && ack[9] == 0x00) {
+    if (readAckFrame(ack, sizeof(ack), actualLen, 0x73, 1500) &&
+        actualLen >= 78 && ack[8] == 0x00 && ack[9] == 0x00) {
         for (int i = 0; i < 16; i++) {
-            int offset = 10 + i * 6; // 2-byte gate index + 4-byte LE threshold
-            trigger_thresholds[i] = parseLEUint32(&ack[offset + 2]);
+            trigger_thresholds[i] = parseLEUint32(&ack[10 + i * 4]);
         }
         return true;
     }
@@ -825,19 +844,26 @@ bool LD2410S::readHoldThresholds(uint32_t hold_thresholds[16])
 {
     processIncoming();
 
+    // Command 0x0077 (Read hold thresholds for gates 0..15):
+    // len=0x0022 (34 bytes): cmd(0x0077) + 16 * 2-byte gate indices (0x0000..0x000F)
     sendFrameHead();
-    const uint8_t cmd[] = {0x61, 0x00, 0x73, 0x00};
+    const uint8_t cmd[] = {
+        0x22, 0x00, 0x77, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+        0x04, 0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00,
+        0x08, 0x00, 0x09, 0x00, 0x0A, 0x00, 0x0B, 0x00,
+        0x0C, 0x00, 0x0D, 0x00, 0x0E, 0x00, 0x0F, 0x00};
     _serial.write(cmd, sizeof(cmd));
     sendFrameEnd();
     _serial.flush();
 
+    // ACK: FD FC FB FA | 44 00 | 77 01 | 00 00 | 16 * 4-byte LE values | 04 03 02 01 (78 bytes)
     uint8_t ack[RX_BUFFER_SIZE];
     size_t actualLen = 0;
-    if (readAckFrame(ack, sizeof(ack), actualLen, 0x73, 1500) &&
-        actualLen >= 110 && ack[8] == 0x00 && ack[9] == 0x00) {
+    if (readAckFrame(ack, sizeof(ack), actualLen, 0x77, 1500) &&
+        actualLen >= 78 && ack[8] == 0x00 && ack[9] == 0x00) {
         for (int i = 0; i < 16; i++) {
-            int offset = 10 + i * 6; // 2-byte gate index + 4-byte LE threshold
-            hold_thresholds[i] = parseLEUint32(&ack[offset + 2]);
+            hold_thresholds[i] = parseLEUint32(&ack[10 + i * 4]);
         }
         return true;
     }
