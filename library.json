@@ -6,13 +6,13 @@
   "repository":
   {
     "type": "git",
-    "url": "https://github.com/phuongnamzz/HLK-LD2410S"
+    "url": "https://github.com/autheet/HLK-LD2410S"
   },
   "authors":
   [
     {
-      "name": "phuongnam",
-      "email": "phuongnam720pro@gmail.com"
+      "name": "joern",
+      "email": "joern@autheet.com"
     }
   ],
   "license": "MIT",
