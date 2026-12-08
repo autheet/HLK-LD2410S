@@ -234,7 +234,8 @@ public:
     }
 
     /**
-     * @brief Put RX/TX pins into high-Z INPUT state.
+     * @brief Release RX to high-Z INPUT and hold TX cleanly idle HIGH (INPUT_PULLUP)
+     *        so an always-powered radar does not see a UART BREAK glitch.
      */
     void releasePins() const
     {
@@ -242,7 +243,7 @@ public:
             pinMode(_rxPin, INPUT);
         }
         if (_txPin >= 0) {
-            pinMode(_txPin, INPUT);
+            pinMode(_txPin, INPUT_PULLUP);
         }
     }
 

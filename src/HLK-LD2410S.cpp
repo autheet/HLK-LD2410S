@@ -310,6 +310,8 @@ bool LD2410S::begin(uint32_t baudrate)
         delay(50);
     }
 
+    // Never leave the radar stranded in config mode (silences UART and OT2)
+    exitConfigMode();
     return false;
 }
 
@@ -317,6 +319,66 @@ void LD2410S::beginPassive(uint32_t baudrate)
 {
     _serial.begin(baudrate, SERIAL_8N1, _rxPin, _txPin);
     resetParser();
+}
+
+void LD2410S::resetSerial(uint32_t baudrate, uint32_t waitMs)
+{
+    _serial.end();
+    if (_rxPin >= 0) {
+        pinMode(_rxPin, INPUT);
+    }
+    if (_txPin >= 0) {
+        // Hold radar RX cleanly idle HIGH during UART pause to avoid a BREAK glitch
+        pinMode(_txPin, INPUT_PULLUP);
+    }
+    if (waitMs > 0) {
+        delay(waitMs);
+    }
+    _serial.begin(baudrate, SERIAL_8N1, _rxPin, _txPin);
+    while (_serial.available()) {
+        _serial.read();
+    }
+    resetParser();
+}
+
+bool LD2410S::softReset(uint32_t baudrate, uint32_t waitMs)
+{
+    resetSerial(baudrate, waitMs);
+
+    // Recover if the radar was stranded in config mode from a prior session
+    exitConfigMode();
+
+    bool inConfig = false;
+    for (int i = 0; i < 2; ++i) {
+        if (enterConfigMode()) {
+            inConfig = true;
+            break;
+        }
+        delay(50);
+    }
+    if (!inConfig) {
+        return false;
+    }
+
+    bool modeOk = false;
+    for (int i = 0; i < 2; ++i) {
+        if (switchToMinimalMode()) {
+            modeOk = true;
+            break;
+        }
+        delay(50);
+    }
+
+    // Always exit config mode so the radar resumes detection and UART/OT2 output
+    bool exited = false;
+    for (int i = 0; i < 2; ++i) {
+        if (exitConfigMode()) {
+            exited = true;
+            break;
+        }
+        delay(50);
+    }
+    return modeOk && exited;
 }
 
 uint32_t LD2410S::lastFrameTime() const
@@ -555,6 +617,12 @@ bool LD2410S::writeGenericParametersCommand()
 
 bool LD2410S::writeGenericConfig(uint32_t delay_s, float status_report_hz, float range_report_hz, uint32_t response_speed)
 {
+    if (delay_s < MIN_UNMANNED_DELAY_S) {
+        delay_s = MIN_UNMANNED_DELAY_S;
+    } else if (delay_s > MAX_UNMANNED_DELAY_S) {
+        delay_s = MAX_UNMANNED_DELAY_S;
+    }
+
     processIncoming();
 
     sendFrameHead();

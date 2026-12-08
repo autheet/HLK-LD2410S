@@ -39,6 +39,8 @@ class LD2410S
 public:
     static constexpr size_t RX_BUFFER_SIZE = 128; // Largest frame: 110-byte 16-gate threshold ACK
     static constexpr uint32_t FRAME_TIMEOUT_MS = 150;
+    static constexpr uint32_t MIN_UNMANNED_DELAY_S = 10;
+    static constexpr uint32_t MAX_UNMANNED_DELAY_S = 120;
 
     /**
      * @brief Constructor
@@ -67,8 +69,23 @@ public:
     void beginPassive(uint32_t baudrate = 115200);
 
     /**
+     * @brief Stop UART, hold radar RX cleanly idle HIGH for waitMs, then restart UART and parser
+     * @param baudrate 115200 or 256000
+     * @param waitMs Pause duration in milliseconds between serial stop and start (default 150)
+     */
+    void resetSerial(uint32_t baudrate = 115200, uint32_t waitMs = 150);
+
+    /**
+     * @brief Perform a full UART stop/wait/start plus protocol re-sync (exits config mode cleanly)
+     * @param baudrate 115200 or 256000
+     * @param waitMs Pause duration in milliseconds between serial stop and start (default 150)
+     * @return true if minimal-mode switch and config-mode exit both succeeded
+     */
+    bool softReset(uint32_t baudrate = 115200, uint32_t waitMs = 150);
+
+    /**
      * @brief Set generic parameters like unmanned delay and reporting frequency
-     * @param delay_s Unmanned delay in seconds (0 to 120)
+     * @param delay_s Unmanned delay in seconds (10 to 120; clamped to protocol minimum 10)
      * @param status_report_hz Status reporting frequency in Hz (0.5 to 8.0)
      * @param range_report_hz Distance reporting frequency in Hz (0.5 to 8.0)
      * @param response_speed Response speed (5 for Normal, 10 for Fast)
