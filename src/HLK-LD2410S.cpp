@@ -39,6 +39,13 @@ void LD2410S::resetParser()
     _resyncNeeded = false;
 }
 
+void LD2410S::clearDetectionState()
+{
+    _motion = false;
+    _targetState = 0;
+    _distance = 0;
+}
+
 uint32_t LD2410S::droppedFrames() const
 {
     return _droppedFrames;
@@ -405,6 +412,7 @@ bool LD2410S::parseMinimalFrame(const uint8_t *frame, size_t len)
         return false;
     }
 
+    _targetState = target_state;
     _lastFrameTime = millis();
     _distance = (static_cast<uint16_t>(frame[3]) << 8) | frame[2];
     return true;
@@ -427,6 +435,7 @@ bool LD2410S::parseStandardFrame(const uint8_t *frame, size_t len)
         return false;
     }
 
+    _targetState = target_state;
     _lastFrameTime = millis();
     _motion = (target_state == 2 || target_state == 3);
     _distance = static_cast<uint16_t>(frame[8]) | (static_cast<uint16_t>(frame[9]) << 8);
@@ -450,6 +459,11 @@ bool LD2410S::parseStandardFrame(const uint8_t *frame, size_t len)
 bool LD2410S::isMotionDetected() const
 {
     return _motion;
+}
+
+uint8_t LD2410S::getTargetState() const
+{
+    return _targetState;
 }
 
 uint16_t LD2410S::getDistance() const
@@ -576,6 +590,7 @@ bool LD2410S::exitConfigMode()
     size_t actualLen = 0;
     if (readAckFrame(ack, sizeof(ack), actualLen, 0xFE, 500) &&
         actualLen >= 14 && ack[8] == 0x00 && ack[9] == 0x00) {
+        clearDetectionState();
         LD2410S_LOG_LINE("Exit config mode Ok");
         return true;
     }
