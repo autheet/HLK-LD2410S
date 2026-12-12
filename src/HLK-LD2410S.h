@@ -104,6 +104,11 @@ public:
     void resetParser();
 
     /**
+     * @brief Clear cached detection state (motion flag, raw target state, and distance)
+     */
+    void clearDetectionState();
+
+    /**
      * @brief Total dropped/corrupt frames observed since construction
      */
     uint32_t droppedFrames() const;
@@ -225,6 +230,12 @@ public:
     bool isMotionDetected() const;
 
     /**
+     * @brief Get raw LD2410S target state byte from the last parsed frame
+     *        (0/1 = unmanned, 2 = moving, 3 = stationary/micro-motion)
+     */
+    uint8_t getTargetState() const;
+
+    /**
      * @brief Get the timestamp (millis) of the last parsed frame
      * @return millis timestamp
      */
@@ -296,6 +307,7 @@ protected:
     int _rxPin;                    ///< GPIO used for sensor TX
     int _txPin;                    ///< GPIO used for sensor RX
     bool _motion = false;          ///< Internal motion state
+    uint8_t _targetState = 0;      ///< Raw target state from last parsed frame (0..3)
     uint16_t _distance = 0;        ///< Last known distance
     uint32_t _lastFrameTime = 0;   ///< Last frame millis
 
