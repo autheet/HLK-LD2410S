@@ -397,9 +397,9 @@ bool LD2410S::parseMinimalFrame(const uint8_t *frame, size_t len)
     }
 
     uint8_t target_state = frame[1];
-    if (target_state == 0 || target_state == 1 || target_state == 2) {
+    if (target_state == 0 || target_state == 1) {
         _motion = false;
-    } else if (target_state == 3) {
+    } else if (target_state == 2 || target_state == 3) {
         _motion = true;
     } else {
         return false;
