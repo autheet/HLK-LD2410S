@@ -242,6 +242,41 @@ public:
     uint32_t lastFrameTime() const;
 
     /**
+     * @brief Reset auto-calibration progress tracking before starting a new calibration
+     */
+    void resetAutoCalProgress();
+
+    /**
+     * @brief Returns true if at least one 0x03 auto-calibration progress frame was received
+     */
+    bool hasAutoCalProgress() const;
+
+    /**
+     * @brief Raw 16-bit progress value from the latest 0x03 calibration progress frame
+     */
+    uint16_t getAutoCalProgressRaw() const;
+
+    /**
+     * @brief Best-effort 0..100% auto-calibration progress (handles both 0..100 and 0..10000 scales)
+     */
+    uint8_t getAutoCalProgressPercent(uint32_t elapsedMs = 0, uint32_t expectedDurationMs = 0) const;
+
+    /**
+     * @brief Returns true once the 0x03 progress stream reaches 100% or normal presence frames resume
+     */
+    bool isAutoCalComplete(uint32_t elapsedMs, uint32_t expectedDurationMs) const;
+
+    /**
+     * @brief Timestamp (millis) of the most recent 0x03 calibration progress frame
+     */
+    uint32_t lastAutoCalProgressTime() const;
+
+    /**
+     * @brief Timestamp (millis) of the most recent presence data frame (minimal or standard, excluding 0x03)
+     */
+    uint32_t lastDataFrameTime() const;
+
+    /**
      * @brief Get target distance
      * @return Distance in cm
      */
@@ -309,7 +344,12 @@ protected:
     bool _motion = false;          ///< Internal motion state
     uint8_t _targetState = 0;      ///< Raw target state from last parsed frame (0..3)
     uint16_t _distance = 0;        ///< Last known distance
-    uint32_t _lastFrameTime = 0;   ///< Last frame millis
+    uint32_t _lastFrameTime = 0;   ///< Last frame millis (any data/progress frame)
+    uint32_t _lastDataFrameTime = 0; ///< Last presence data frame millis (excludes 0x03 progress)
+    bool _calProgressSeen = false;
+    uint16_t _calProgressRaw = 0;
+    uint16_t _calProgressMaxRaw = 0;
+    uint32_t _calLastProgressTime = 0;
 
     // Unified frame parser state
     uint8_t _rxBuf[RX_BUFFER_SIZE] = {0};

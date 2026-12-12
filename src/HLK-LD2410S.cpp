@@ -46,6 +46,72 @@ void LD2410S::clearDetectionState()
     _distance = 0;
 }
 
+void LD2410S::resetAutoCalProgress()
+{
+    _calProgressSeen = false;
+    _calProgressRaw = 0;
+    _calProgressMaxRaw = 0;
+    _calLastProgressTime = 0;
+}
+
+bool LD2410S::hasAutoCalProgress() const
+{
+    return _calProgressSeen;
+}
+
+uint16_t LD2410S::getAutoCalProgressRaw() const
+{
+    return _calProgressRaw;
+}
+
+uint8_t LD2410S::getAutoCalProgressPercent(uint32_t elapsedMs, uint32_t expectedDurationMs) const
+{
+    if (!_calProgressSeen) {
+        return 0;
+    }
+    if (_calProgressMaxRaw > 100) {
+        uint16_t pct = _calProgressRaw / 100;
+        return pct > 100 ? 100 : static_cast<uint8_t>(pct);
+    }
+    // Before raw exceeds 100, avoid flashing 50..100% during the first ~10% of the scan
+    // if the chip uses the 0..10000 (percent * 100) scale.
+    if (expectedDurationMs > 0 && elapsedMs < (expectedDurationMs / 10UL) && _calProgressRaw >= 50) {
+        return 0;
+    }
+    return _calProgressRaw > 100 ? 100 : static_cast<uint8_t>(_calProgressRaw);
+}
+
+bool LD2410S::isAutoCalComplete(uint32_t elapsedMs, uint32_t expectedDurationMs) const
+{
+    if (!_calProgressSeen) {
+        return false;
+    }
+    // Explicit 100.00% on 0..10000 scale (progress * 100)
+    if (_calProgressRaw >= 10000) {
+        return true;
+    }
+    uint32_t minExpectedMs = (expectedDurationMs * 80UL) / 100UL;
+    // Explicit 100% on 0..100 scale (guarded against 1.00% == 100 early in a 0..10000 scan)
+    if (_calProgressMaxRaw <= 100 && _calProgressRaw >= 100 && elapsedMs >= minExpectedMs) {
+        return true;
+    }
+    // Radar stopped emitting 0x03 progress frames and resumed normal presence frames
+    if (_lastDataFrameTime > _calLastProgressTime && elapsedMs >= minExpectedMs) {
+        return true;
+    }
+    return false;
+}
+
+uint32_t LD2410S::lastAutoCalProgressTime() const
+{
+    return _calLastProgressTime;
+}
+
+uint32_t LD2410S::lastDataFrameTime() const
+{
+    return _lastDataFrameTime;
+}
+
 uint32_t LD2410S::droppedFrames() const
 {
     return _droppedFrames;
@@ -414,15 +480,25 @@ bool LD2410S::parseMinimalFrame(const uint8_t *frame, size_t len)
 
     _targetState = target_state;
     _lastFrameTime = millis();
+    _lastDataFrameTime = _lastFrameTime;
     _distance = (static_cast<uint16_t>(frame[3]) << 8) | frame[2];
     return true;
 }
 
 bool LD2410S::parseStandardFrame(const uint8_t *frame, size_t len)
 {
-    // Auto-threshold calibration progress frame: F4 F3 F2 F1 <len> 03 ... F8 F7 F6 F5
+    // Auto-threshold calibration progress frame:
+    // F4 F3 F2 F1 <len_lo> <len_hi> 03 <prog_lo> <prog_hi> F8 F7 F6 F5
     if (len >= 13 && len <= 16 && frame[6] == 0x03) {
-        _lastFrameTime = millis();
+        uint16_t raw = static_cast<uint16_t>(frame[7]) |
+                       (static_cast<uint16_t>(frame[8]) << 8);
+        _calProgressRaw = raw;
+        if (raw > _calProgressMaxRaw) {
+            _calProgressMaxRaw = raw;
+        }
+        _calProgressSeen = true;
+        _calLastProgressTime = millis();
+        _lastFrameTime = _calLastProgressTime;
         return true;
     }
 
@@ -437,6 +513,7 @@ bool LD2410S::parseStandardFrame(const uint8_t *frame, size_t len)
 
     _targetState = target_state;
     _lastFrameTime = millis();
+    _lastDataFrameTime = _lastFrameTime;
     _motion = (target_state == 2 || target_state == 3);
     _distance = static_cast<uint16_t>(frame[8]) | (static_cast<uint16_t>(frame[9]) << 8);
 
@@ -871,6 +948,7 @@ bool LD2410S::writeSensitivityConfig(const uint32_t trigger_thresholds[16], cons
 
 bool LD2410S::runAutoCalibration(uint16_t duration_s, uint16_t trigger_factor, uint16_t retention_factor)
 {
+    resetAutoCalProgress();
     processIncoming();
 
     // Command 0x0009 (Automatically update threshold):
